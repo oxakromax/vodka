@@ -180,6 +180,12 @@ pub(crate) struct HostPolicy {
     pub compact_prebuilt_rt: bool,
     pub keep_updatable_rt_whole: bool,
     pub order_rt_position_copies: bool,
+    /// Frames the dispatches that trace are held back for after the first
+    /// one and after a stretch without (`LARP_RT_HOLD_FRAMES`, `rt.rs`).
+    pub rt_hold_frames: u64,
+    /// The least level anisotropic samplers filter at (`LARP_ANISOTROPY`,
+    /// `sampler.rs`); `None` keeps the title's levels.
+    pub anisotropy_floor: Option<u32>,
     // Snapshot for reporting. The translator owns this switch and its override.
     pub bvh_fences: bool,
 }
@@ -255,6 +261,8 @@ impl HostPolicy {
             },
             keep_updatable_rt_whole: nvidia_wine,
             order_rt_position_copies: nvidia_wine,
+            rt_hold_frames: rt_hold_frames_for(amd, setting("LARP_RT_HOLD_FRAMES").as_deref()),
+            anisotropy_floor: anisotropy_floor_for(amd, setting("LARP_ANISOTROPY").as_deref()),
             bvh_fences: amd,
         }
     }
@@ -326,6 +334,7 @@ impl HostPolicy {
             device = format_args!("{:#06x}", self.device_id),
             driver = driver.as_deref(), quirks = %active.join(","),
             worker_cap = self.pipeline_worker_cap, LARP_AMD_GLASS_PREPASS = self.glass_setting,
+            rt_hold_frames = self.rt_hold_frames, anisotropy_floor = self.anisotropy_floor,
             kills_go_on = emit::kills_go_on_key().as_deref().unwrap_or("off"),
             shader_opt = emit::shader_opt(), float_bits = emit::host_float_bits(),
             "host device: vendor policy"
@@ -468,6 +477,25 @@ fn drop_unbuilt_for(amd: bool, asked: Option<&str>) -> bool {
     }
 }
 
+/// vodka-rdna aa1e59c, from port-gellhorn (gellhorn-050 387dc775): an RX 7600
+/// hung (DXGI_ERROR_DEVICE_HUNG) at the first frames that traced on entering
+/// the world, with built and empty structures alike. 60 frames on AMD, none
+/// elsewhere; `LARP_RT_HOLD_FRAMES=<n>` sets it, `0` turns it off.
+fn rt_hold_frames_for(amd: bool, asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(if amd { 60 } else { 0 })
+}
+
+/// vodka-rdna abd7f39, from SousaTrashBin/larp a46b0a1 (larp-winner b615502):
+/// `LARP_ANISOTROPY=<2..16>` (an `x` suffix allowed) is the least level the
+/// title's anisotropic samplers filter at (the console build asks for 2x to
+/// 8x). Unset: 16 on AMD, the title's levels elsewhere. `0`, `off` or any
+/// other value keeps the title's levels.
+fn anisotropy_floor_for(amd: bool, asked: Option<&str>) -> Option<u32> {
+    let Some(text) = asked else { return amd.then_some(16) };
+    let n: u32 = text.trim().trim_end_matches(['x', 'X']).parse().ok()?;
+    (2..=16).contains(&n).then_some(n)
+}
+
 fn glass_override(value: Result<String, std::env::VarError>) -> (Option<bool>, &'static str) {
     match value.as_deref().map(str::trim) {
         Ok("1") => (Some(true), "1"),
@@ -504,6 +532,44 @@ fn affected_shadow_driver(umd: Option<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_hold_defaults_to_60_frames_on_amd_and_reads_overrides() {
+        for amd in [false, true] {
+            assert_eq!(rt_hold_frames_for(amd, None), if amd { 60 } else { 0 });
+            assert_eq!(rt_hold_frames_for(amd, Some("junk")), if amd { 60 } else { 0 });
+            assert_eq!(rt_hold_frames_for(amd, Some(" 0 ")), 0);
+            assert_eq!(rt_hold_frames_for(amd, Some("120")), 120);
+        }
+    }
+
+    #[test]
+    fn anisotropy_floor_defaults_to_16_on_amd_and_reads_a_level_from_2_to_16() {
+        assert_eq!(anisotropy_floor_for(true, None), Some(16));
+        assert_eq!(anisotropy_floor_for(false, None), None);
+        for amd in [false, true] {
+            assert_eq!(anisotropy_floor_for(amd, Some("16")), Some(16));
+            assert_eq!(anisotropy_floor_for(amd, Some(" 8x ")), Some(8));
+            for off in ["", "0", "1", "17", "on", "off", "-4"] {
+                assert_eq!(anisotropy_floor_for(amd, Some(off)), None, "{off}");
+            }
+        }
+    }
+
+    #[test]
+    fn hold_and_anisotropy_follow_the_vendor_policy() {
+        let amd = HostPolicy::defaults(Vendor::Amd, 0x7480, "", false, || None);
+        let nvidia = HostPolicy::defaults(Vendor::Nvidia, 0x2484, "RTX 4070", false, || None);
+        assert_eq!((amd.rt_hold_frames, amd.anisotropy_floor), (60, Some(16)));
+        assert_eq!((nvidia.rt_hold_frames, nvidia.anisotropy_floor), (0, None));
+        let set = |key: &str| match key {
+            "LARP_RT_HOLD_FRAMES" => Ok("0".to_owned()),
+            "LARP_ANISOTROPY" => Ok("off".to_owned()),
+            _ => Err(VarError::NotPresent),
+        };
+        let off = HostPolicy::detect(Vendor::Amd, 0x7480, "", false, || None, set);
+        assert_eq!((off.rt_hold_frames, off.anisotropy_floor), (0, None));
+    }
 
     #[test]
     fn new_mappings_default_to_copy_ordering_only_on_amd() {

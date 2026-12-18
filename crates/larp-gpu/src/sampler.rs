@@ -28,6 +28,11 @@ struct Fields {
 
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
+        self.host_at(anisotropy_floor())
+    }
+
+    /// [`Self::host`] with anisotropic samplers raised to `floor` ([`raised`]).
+    fn host_at(&self, floor: Option<u32>) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -55,7 +60,7 @@ impl Fields {
             // Tequila 94e3ef8: leave LARP_MIP_BIAS to the shared host policy.
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                raised(self.anisotropy.clamp(1, 16), true, floor)
             } else {
                 1
             },
@@ -94,11 +99,34 @@ fn level_bias(primary: f32, secondary: f32, use_secondary: bool) -> f32 {
     sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
 }
 
+/// The least level the title's anisotropic samplers filter at on the host
+/// (`LARP_ANISOTROPY`: 16 on an AMD host unless set, the title's levels
+/// elsewhere; see the vendor policy). `None` keeps the title's levels.
+/// Sharper ground and road textures at flat angles; other samplers stay as
+/// they are. From vodka-rdna abd7f39 (SousaTrashBin/larp a46b0a1).
+pub(crate) fn anisotropy_floor() -> Option<u32> {
+    crate::vendor::policy().anisotropy_floor
+}
+
+/// The level a sampler filters at on the host: the title's `level`, raised
+/// to `floor` when the sampler is anisotropic (its filter says so and its
+/// level is over 1), never lowered and never past 16.
+pub(crate) fn raised(level: u32, anisotropic: bool, floor: Option<u32>) -> u32 {
+    match floor {
+        Some(n) if anisotropic && level > 1 => level.max(n).min(16),
+        _ => level,
+    }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    fields(words).host()
+}
+
+fn fields(words: &[u32; 27]) -> Fields {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -113,7 +141,6 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
 }
 
 #[cfg(test)]
@@ -148,6 +175,34 @@ mod tests {
         assert_eq!(level_bias(-0.0, -1.5, false).to_bits(), (-0.0f32).to_bits());
         assert_eq!(level_bias(-0.25, -2.0, false).to_bits(), (-0.25f32).to_bits());
         assert_eq!(level_bias(f32::NAN, -2.0, false).to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn only_anisotropic_samplers_are_raised_and_never_lowered() {
+        assert_eq!(raised(4, true, None), 4);
+        assert_eq!(raised(4, true, Some(16)), 16);
+        assert_eq!(raised(2, true, Some(8)), 8);
+        assert_eq!(raised(16, true, Some(8)), 16);
+        assert_eq!(raised(1, true, Some(16)), 1);
+        assert_eq!(raised(4, false, Some(16)), 4);
+    }
+
+    #[test]
+    fn console_anisotropic_samplers_take_the_floor() {
+        let mut words = [0; 27];
+        words[10] = 8.0f32.to_bits();
+        words[13] = 4;
+        // Anisotropic bilinear: raised; bilinear: left at 1.
+        words[1..=3].copy_from_slice(&[3, 3, 2]);
+        assert_eq!(fields(&words).host_at(None).MaxAnisotropy, 4);
+        assert_eq!(fields(&words).host_at(Some(16)).MaxAnisotropy, 16);
+        assert_eq!(fields(&words).host_at(Some(16)).Filter.0, 0x55);
+        words[1..=3].copy_from_slice(&[1, 1, 2]);
+        assert_eq!(fields(&words).host_at(Some(16)).MaxAnisotropy, 1);
+        // The rest of the description is the same with and without it.
+        words[1..=3].copy_from_slice(&[3, 3, 2]);
+        let (plain, high) = (fields(&words).host_at(None), fields(&words).host_at(Some(16)));
+        assert_eq!(format!("{:?}", D3D12_SAMPLER_DESC { MaxAnisotropy: 4, ..high }), format!("{plain:?}"));
     }
 
     #[test]

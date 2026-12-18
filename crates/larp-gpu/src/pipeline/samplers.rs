@@ -222,6 +222,26 @@ fn words(s: &StaticSampler) -> Words {
     ]
 }
 
+/// The anisotropic filters (`D3D12_FILTER_ANISOTROPIC` 0x55 and its
+/// comparison, minimum and maximum forms).
+fn anisotropic(filter: u32) -> bool {
+    filter & 0x7f == 0x55
+}
+
+/// The level a static sampler filters at on the host: the title's, raised to
+/// `LARP_ANISOTROPY`'s floor when it is anisotropic
+/// (`crate::sampler::anisotropy_floor`). A raised sampler serializes into
+/// another root signature, so its pipelines' blobs are named apart from the
+/// ones saved without the floor; the places ([`places`]) stay the title's,
+/// as [`prime`] makes each place's sampler with the same level.
+pub(crate) fn host_anisotropy(filter: u32, level: u32) -> u32 {
+    host_anisotropy_at(filter, level, crate::sampler::anisotropy_floor())
+}
+
+fn host_anisotropy_at(filter: u32, level: u32, floor: Option<u32>) -> u32 {
+    crate::sampler::raised(level, anisotropic(filter), floor)
+}
+
 fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(w[0] as i32),
@@ -229,7 +249,7 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
         AddressW: D3D12_TEXTURE_ADDRESS_MODE(w[3] as i32),
         MipLODBias: f32::from_bits(w[4]),
-        MaxAnisotropy: w[5],
+        MaxAnisotropy: host_anisotropy(w[0], w[5]),
         ComparisonFunc: D3D12_COMPARISON_FUNC(w[6] as i32),
         BorderColor: D3D12_STATIC_BORDER_COLOR(w[7] as i32),
         MinLOD: f32::from_bits(w[8]),
@@ -264,6 +284,25 @@ mod tests {
             border: w[7],
             min_lod: f32::from_bits(w[8]),
             max_lod: f32::from_bits(w[9]),
+        }
+    }
+
+    #[test]
+    fn the_floor_raises_only_the_titles_anisotropic_static_samplers() {
+        let mut levels: Vec<u32> = TITLE.iter().filter(|w| anisotropic(w[0])).map(|w| w[5]).collect();
+        levels.sort_unstable();
+        assert_eq!(levels, vec![2, 4, 4, 4, 8]);
+        for w in &TITLE {
+            assert_eq!(host_anisotropy_at(w[0], w[5], None), w[5]);
+            let high = host_anisotropy_at(w[0], w[5], Some(16));
+            assert_eq!(high, if anisotropic(w[0]) { 16 } else { w[5] }, "{w:x?}");
+            assert_eq!(host_anisotropy_at(w[0], w[5], Some(4)), if anisotropic(w[0]) { w[5].max(4) } else { w[5] });
+        }
+        for filter in [0x55, 0xd5, 0x155, 0x1d5] {
+            assert!(anisotropic(filter), "{filter:#x}");
+        }
+        for filter in [0x0, 0x15, 0x14, 0x95] {
+            assert!(!anisotropic(filter), "{filter:#x}");
         }
     }
 

@@ -243,6 +243,78 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Whether the dispatches that trace are held back now (dropped, as before [`Ready`]): for
+/// the vendor policy's `rt_hold_frames` frames (`LARP_RT_HOLD_FRAMES`: 60 on an AMD host,
+/// else 0) from the first one that traces, and again from the first after [`HOLD_GAP`]
+/// frames with none (a loading screen).
+///
+/// vodka-rdna aa1e59c, from port-gellhorn (gellhorn-050 387dc775, RESEARCH.md section 13):
+/// on an RX 7600 the device hung (DXGI_ERROR_DEVICE_HUNG) at the first frames that traced on
+/// entering the world, with every program tracing an empty top level or nothing built as
+/// well, so dropping dispatches over unbuilt structures ([`drop_unbuilt`]) does not cover it:
+/// it is the first tracing frames meeting the world's loading, not what is traced. Held back,
+/// 8 of 8 boots kept the device, and the lighting was the same once they ran.
+fn held() -> bool {
+    let frames = crate::vendor::policy().rt_hold_frames;
+    if frames == 0 {
+        return false;
+    }
+    static START: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let held = holds(&START, &LAST, crate::frame::current(), frames);
+    if held {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                frames,
+                "host ray tracing: the first frames that trace after a stretch without are held back \
+                 (LARP_RT_HOLD_FRAMES)"
+            );
+        });
+    }
+    held
+}
+
+/// [`held`] for frame `now`, with the frame its hold began at (`start`) and the last frame
+/// asked (`last`, `u64::MAX` before the first).
+fn holds(start: &AtomicU64, last: &AtomicU64, now: u64, frames: u64) -> bool {
+    let before = last.swap(now, Ordering::Relaxed);
+    if before == u64::MAX || now > before.saturating_add(HOLD_GAP) {
+        start.store(now, Ordering::Relaxed);
+    }
+    now < start.load(Ordering::Relaxed).saturating_add(frames)
+}
+
+/// Frames without a dispatch that traces after which [`held`] holds the next ones back again.
+const HOLD_GAP: u64 = 30;
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn the_first_tracing_frames_are_held_and_again_after_a_gap() {
+        let (start, last) = (AtomicU64::new(0), AtomicU64::new(u64::MAX));
+        let held = |now| holds(&start, &last, now, 60);
+        // From the first frame that traces, 60 frames (several dispatches a frame), whatever
+        // the frame count is then.
+        for now in 500..560 {
+            assert!(held(now) && held(now), "{now}");
+        }
+        for now in 560..600 {
+            assert!(!held(now), "{now}");
+        }
+        // A gap of up to HOLD_GAP frames without tracing keeps going.
+        assert!(!held(599 + HOLD_GAP));
+        // A longer one (a loading screen) holds the next 60 back again.
+        let back = 599 + 2 * HOLD_GAP + 1;
+        for now in back..back + 60 {
+            assert!(held(now), "{now}");
+        }
+        assert!(!held(back + 60));
+    }
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
@@ -2383,6 +2455,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    if held() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title {
@@ -3263,10 +3339,10 @@ fn slot_owners(
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
-/// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
-/// dispatch is dropped (counted for `hash`).
+/// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made or
+/// while [`held`]: the dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || held() {
         count(hash, P_DROPPED);
         return false;
     }
