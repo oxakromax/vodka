@@ -8785,8 +8785,29 @@ fn relay_worker() {
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let Some(n) = landable(&fences, completed) else {
+                    // Diagnostic build: report DRED breadcrumbs and in-flight commands
+                    // for the flights still in the line, as relay_land does for the
+                    // flights it was about to land.
+                    let flights: Vec<&Flight> = line
+                        .line
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Run(flight) => Some(flight),
+                            _ => None,
+                        })
+                        .collect();
+                    let runs: Vec<&HostList> = flights
+                        .iter()
+                        .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                        .collect();
+                    let details = host.removal_data(&runs);
+                    let notes = last_notes(&runs);
                     drop(line);
-                    fail(format_args!("device removed while checking relay fences ({completed:?})"));
+                    fail(format_args!(
+                        "device removed while checking relay fences ({completed:?}){}{}",
+                        details,
+                        notes
+                    ));
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -19231,11 +19252,14 @@ unsafe fn append_breadcrumbs(
     if progress.is_empty() {
         text.push_str("; DRED returned no command lists. The failing operation is unknown.");
     } else {
+        // Diagnostic build: put the stopped list's command and the work in flight
+        // before the (often >16 KiB) per-list breadcrumb list, so the launcher's
+        // line cap does not cut it away.
+        text.push_str(&stopped);
         text.push_str(&format!("; breadcrumbs (commands done/recorded): {}", progress.join(", ")));
         if !unfinished {
             text.push_str("; every reported command list had finished. The failing operation is unknown.");
         }
-        text.push_str(&stopped);
     }
 }
 
