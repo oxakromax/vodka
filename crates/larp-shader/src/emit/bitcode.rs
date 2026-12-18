@@ -329,6 +329,9 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// With [`Self::fast_fp`], f32 binary ops carry `0x19` (no `nnan`/`ninf`)
+    /// instead of `fast` (`0x1f`): [`super::NAN_SAFE_FAST_FP`].
+    fast_fp_nan_safe: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
@@ -555,6 +558,18 @@ impl Module {
     /// instructions and fast-math algebraic folding in [`Module::optimise`].
     pub fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
+    }
+
+    /// Writes `0x19` (`UnsafeAlgebra | nsz | arcp`, without `nnan`/`ninf`, so
+    /// the driver keeps NaN/Inf guards) on fast f32 binary ops instead of
+    /// `fast` (`0x1f`, the default).
+    pub fn set_fast_fp_nan_safe(&mut self, on: bool) {
+        self.fast_fp_nan_safe = on;
+    }
+
+    /// The LLVM fast-math flags a fast f32 binary op is written with.
+    pub(crate) fn fast_fp_flags(&self) -> u64 {
+        super::fast_math_flags(self.fast_fp_nan_safe)
     }
 
     /// Marks output signature IDs whose backward dataflow cone must stay
@@ -2286,7 +2301,11 @@ impl Module {
                         // `MUFU.RCP` for `1.0 / x` and fuse `FFMA`, while keeping the
                         // entire `SV_Position` / `SV_Depth*` / clip / cull backward cone,
                         // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
-                        // sign-bit negations strictly IEEE-exact.
+                        // sign-bit negations strictly IEEE-exact. Under
+                        // `NAN_SAFE_FAST_FP` (Radeon's default) the flags are
+                        // `0x19`: without `nnan` (0x02) and `ninf` (0x04), so
+                        // `amdxc64.dll` keeps NaN/Inf guards and does not spread
+                        // black patches through indirect light.
                         let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
                         if self.fast_fp
                             && !strict_fp[i as usize]
@@ -2294,7 +2313,7 @@ impl Module {
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
-                            w.record(2, &[rel(*a), rel(*b), op.code(), 0x1f]);
+                            w.record(2, &[rel(*a), rel(*b), op.code(), self.fast_fp_flags()]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), op.code()]);
                         }

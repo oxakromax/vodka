@@ -223,6 +223,20 @@ pub(crate) const FAST_FP: u32 = 512;
 /// multiply elsewhere as programs without a check do.
 pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
+/// With [`FAST_FP`], f32 binary ops carry the NaN/Inf-safe fast-math flags
+/// `0x19` (`UnsafeAlgebra | nsz | arcp`) instead of `fast` (`0x1f`): no
+/// `nnan` (`0x02`) or `ninf` (`0x04`), so the driver's compiler keeps the
+/// program's NaN/Inf guards. The default on Radeon outside the RX 9000
+/// allowlist. Adapted from VGLALALA/vodka-rdna v1.4.0 (72a4ee1).
+pub(crate) const NAN_SAFE_FAST_FP: u32 = 32768;
+
+/// The LLVM fast-math flags [`FAST_FP`] puts on f32 binary ops: `fast`
+/// (`0x1f`), or with `nan_safe` ([`NAN_SAFE_FAST_FP`]) `0x19`, the same
+/// without `nnan` (`0x02`) and `ninf` (`0x04`).
+pub(crate) fn fast_math_flags(nan_safe: bool) -> u64 {
+    if nan_safe { 0x19 } else { 0x1f }
+}
+
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // VGLALALA, vodka-rdna #76. Keep v0.7.0's default pass mask on the
@@ -245,9 +259,11 @@ pub fn host_rx_9000() -> bool {
 
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass except fast floating-point math on AMD devices
-///   outside the RX 9000 allowlist. `LARP_AMD_FAST_FP=0/1` overrides both
-///   fast passes on AMD.
+/// - unset: every pass. On AMD devices outside the RX 9000 allowlist
+///   (RX 6000 / RX 7000), 512 stays on with NaN/Inf-safe flags (32768) and
+///   256 (and 16384, which needs it) is left out. On AMD,
+///   `LARP_AMD_FAST_FP=1` takes every pass with `fast` (`0x1f`) and
+///   `LARP_AMD_FAST_FP=0` leaves out 256, 512 and 16384 (strict math).
 /// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -268,6 +284,10 @@ pub fn host_rx_9000() -> bool {
 ///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
 ///   interval scan loop rewriting.
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
+///   16384 the host multiply where no class check reads it (with 256).
+///   32768 with 512, the fast-math flags `0x19` (no `nnan`/`ninf`) instead
+///   of `0x1f`. Never part of the default outside Radeon; an explicit mask
+///   may set it on any device.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -314,8 +334,11 @@ fn lighting_override(value: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Adapted from VGLALALA/vodka-rdna 91aa79c. Fast math can spread NaN/Inf
-/// through indirect lighting on Radeon. A valid explicit mask still wins.
+/// Adapted from VGLALALA/vodka-rdna 91aa79c and v1.4.0 (72a4ee1). Fast
+/// math can spread NaN/Inf through indirect lighting on Radeon: there the
+/// default keeps `FAST_FP` with NaN/Inf-safe flags (`0x19`) and leaves out
+/// the host legacy multiply (`0 * Inf` is NaN). `LARP_AMD_FAST_FP=1` takes
+/// the full fast form, `=0` strict math. A valid explicit mask still wins.
 fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -324,12 +347,12 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
-    let default = if amd && lighting_override(amd_fast) != Some(true) {
-        all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
-    } else {
-        all
+    let default = match (amd, lighting_override(amd_fast)) {
+        (false, _) | (true, Some(true)) => all,
+        (true, Some(false)) => all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL),
+        (true, None) => (all & !(FAST_MUL_LEGACY | CLASS_CONE_MUL)) | NAN_SAFE_FAST_FP,
     };
-    parsed.map_or(default, |n| n & all)
+    parsed.map_or(default, |n| n & (all | NAN_SAFE_FAST_FP))
 }
 
 #[cfg(test)]
@@ -360,11 +383,18 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
 fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
     let all = shader_passes(None, None, false);
     let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
+    let safe = (all & !(FAST_MUL_LEGACY | CLASS_CONE_MUL)) | NAN_SAFE_FAST_FP;
     assert_ne!(strict, all);
+    assert_eq!(all & NAN_SAFE_FAST_FP, 0);
     for mask in [None, Some(""), Some("bogus")] {
-        for fast in [None, Some("0"), Some(" OFF "), Some("false"), Some("typo")] {
-            assert_eq!(shader_passes(mask, fast, true), strict);
+        // Unset or unrecognized: FAST_FP with NaN/Inf-safe flags on Radeon.
+        for fast in [None, Some(""), Some("typo")] {
+            assert_eq!(shader_passes(mask, fast, true), safe);
             assert_eq!(shader_passes(mask, fast, false), all);
+        }
+        for fast in ["0", " OFF ", "false"] {
+            assert_eq!(shader_passes(mask, Some(fast), true), strict);
+            assert_eq!(shader_passes(mask, Some(fast), false), all);
         }
         for fast in ["1", " on ", "TRUE"] {
             assert_eq!(shader_passes(mask, Some(fast), true), all);
@@ -373,6 +403,34 @@ fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
     assert_eq!(shader_passes(Some("0"), Some("1"), true), 0);
     assert_eq!(shader_passes(Some("0x300"), None, true), FAST_FP | FAST_MUL_LEGACY);
     assert_eq!(shader_passes(Some("512"), Some("0"), true), FAST_FP);
+    // An explicit mask may ask for the safe flags on any device.
+    for amd in [false, true] {
+        assert_eq!(shader_passes(Some("0x8200"), None, amd), FAST_FP | NAN_SAFE_FAST_FP);
+    }
+}
+
+/// The safe default keeps the fast float passes but not their `nnan` /
+/// `ninf` flags (vodka-rdna v1.4.0, `0x19`), and never the host legacy
+/// multiply; every other mask keeps `fast` (`0x1f`).
+#[test]
+fn radeon_default_fast_fp_flags_are_nan_inf_safe() {
+    let safe = shader_passes(None, None, true);
+    assert_ne!(safe & FAST_FP, 0);
+    assert_eq!(safe & (FAST_MUL_LEGACY | CLASS_CONE_MUL), 0);
+    assert_eq!(fast_math_flags(safe & NAN_SAFE_FAST_FP != 0), 0x19);
+    // 0x19 is 0x1f without nnan (0x02) and ninf (0x04).
+    assert_eq!(fast_math_flags(safe & NAN_SAFE_FAST_FP != 0), 0x1f & !(0x02 | 0x04));
+    assert_eq!(fast_math_flags(shader_passes(None, None, false) & NAN_SAFE_FAST_FP != 0), 0x1f);
+    assert_eq!(fast_math_flags(shader_passes(None, Some("1"), true) & NAN_SAFE_FAST_FP != 0), 0x1f);
+    let passes = ShaderPasses::new(None, None);
+    assert_eq!(passes.radeon, safe);
+    assert_eq!(fast_math_flags(passes.rx_9000 & NAN_SAFE_FAST_FP != 0), 0x1f);
+    assert_eq!(passes.rx_9000 & FAST_MUL_LEGACY, FAST_MUL_LEGACY);
+    // What the bitcode writer puts on a fast f32 binary op.
+    let mut m = bitcode::Module::default();
+    assert_eq!(m.fast_fp_flags(), 0x1f);
+    m.set_fast_fp_nan_safe(true);
+    assert_eq!(m.fast_fp_flags(), 0x19);
 }
 
 #[test]

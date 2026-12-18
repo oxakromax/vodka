@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep fast floating-point math (`FAST_FP`) on by default on RX 6000 / RX 7000 with NaN/Inf-safe flags (`0x19`: no `nnan` or `ninf`), and keep the host legacy multiply off there. This recovers most of the fast-math speed without the black patches in shaded areas. RX 9000 (`7550`, `7590`), NVIDIA and other hosts are unchanged. `LARP_AMD_FAST_FP=1` still selects the full fast form (`0x1f` and the host legacy multiply) and `LARP_AMD_FAST_FP=0` strict math on any AMD card. An explicit `LARP_SHADER_OPT` still wins; bit `32768` asks for the safe flags. Radeon translations outside RX 9000 use new keys and are built once. Adapted from [VGLALALA/vodka-rdna v1.4.0](https://github.com/VGLALALA/vodka-rdna/releases/tag/v1.4.0).
+
 ## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
 
 **Upgrade from v0.7.6.** Keep the cache and allow one shader translation pass, pipeline preparation and a startup manifest refresh. VSH5 translations use new keys. Compatible driver PSO blobs remain reusable. With matching verified GPU profiles, future releases can keep unchanged shader outputs warm. Water replacements, pixel discard cleanup and Radeon translation changes can require new pipelines.
