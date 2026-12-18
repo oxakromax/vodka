@@ -1375,6 +1375,7 @@ mod tests {
                 "let (is_buffer, cbv) = heap_load_kind(&mut self.s, self.cur, stride, host_is_amd());",
             ),
             ("shader/emit/lower.rs", "&& host_is_amd()"),
+            ("shader/emit/lower.rs", "&& !host_is_amd()"),
             (
                 "shader/emit/mod.rs",
                 "EffectiveSettings, TranslatorFacts, effective_settings, set_translator_facts,",
