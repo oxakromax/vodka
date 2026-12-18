@@ -1169,6 +1169,9 @@ impl Late {
             // A drain-only event holds the worker's place even before its
             // read starts. The drain always reaches it before later uploads.
             let wait_for_drain = !by_drain && matches!(self.read_by, ReadBy::DrainOnly);
+            if by_drain && matches!(*state, Bytes::Reading | Bytes::Cancelled) {
+                state = self.drain_waits_for_worker(state);
+            }
             while matches!(*state, Bytes::Reading | Bytes::Cancelled)
                 || (wait_for_drain && matches!(*state, Bytes::Waiting))
             {
@@ -1184,7 +1187,7 @@ impl Late {
         // either path must also release the other reader.
         let (next, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
             Ok(next) => (next, None),
-            Err(error) => (Bytes::Waiting, Some(error)),
+            Err(error) => (after_panicked_read(by_drain), Some(error)),
         };
         let mut state = self.state();
         *state = if matches!(*state, Bytes::Cancelled) { Bytes::Dropped } else { next };
@@ -1194,7 +1197,13 @@ impl Late {
             if by_drain {
                 std::panic::resume_unwind(error);
             }
-            tracing::warn!("texture events: reader panicked, leaving unread bytes to the drain");
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::error!(
+                    address = format_args!("{:#x}", self.address),
+                    "texture events: a texture worker's read panicked; that texture goes without its copy (said once)"
+                );
+            }
             state = self.state();
         }
         // A worker over the upload bound hands this read back to the drain.
@@ -1203,6 +1212,52 @@ impl Late {
             state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
+}
+
+impl Late {
+    /// The drain (under the submissions' lock) waits for the worker reading
+    /// this event: in one-second beats the stall watcher sees
+    /// (`crate::stall` `TextureRead`), saying one past 2 s. It still waits
+    /// until the worker is done: the drain must not pass a read the worker
+    /// owns. (Port of VGLALALA's vodka-rdna #213, 5db0808.)
+    fn drain_waits_for_worker<'a>(
+        &self,
+        mut state: std::sync::MutexGuard<'a, Bytes>,
+    ) -> std::sync::MutexGuard<'a, Bytes> {
+        let _noted = crate::stall::doing(crate::stall::Doing::TextureRead, self.address);
+        let began = std::time::Instant::now();
+        let mut said = false;
+        while matches!(*state, Bytes::Reading | Bytes::Cancelled) {
+            state = self
+                .settled
+                .wait_timeout(state, std::time::Duration::from_secs(1))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            if !said && matches!(*state, Bytes::Reading | Bytes::Cancelled) && began.elapsed() >= READ_SLOW {
+                said = true;
+                tracing::warn!(
+                    address = format_args!("{:#x}", self.address),
+                    "texture events: a drain still waits for a texture worker's read after 2 s (the driver making or \
+                     paging that texture)"
+                );
+            }
+        }
+        state
+    }
+}
+
+/// A drain's wait for a worker's read this long is said in the log.
+const READ_SLOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a read that panicked leaves. The drain's own panic is resumed and
+/// leaves the bytes unread. A worker's is read with no copy, as when upload
+/// memory runs out: the drain goes without it (the texture keeps what it
+/// held) and does not read it again, since a panic that comes from the
+/// texture's own bytes would come again there, under the submissions' lock
+/// on the title's path. Upload memory the read took before it panicked is
+/// not given back. (Port of VGLALALA's vodka-rdna #213, 5db0808.)
+fn after_panicked_read(by_drain: bool) -> Bytes {
+    if by_drain { Bytes::Waiting } else { Bytes::Read(None, 0) }
 }
 
 /// Reads and detiles `late`'s bytes unless done or of no use any more.
@@ -6334,7 +6389,7 @@ mod registry_tests {
     }
 
     #[test]
-    fn texture_worker_panic_hands_back_to_drain_and_cancelled_read_is_discarded() {
+    fn texture_worker_panic_is_read_with_no_copy_and_cancelled_read_is_discarded() {
         use std::sync::mpsc::sync_channel;
         use std::time::Duration;
 
@@ -6370,9 +6425,10 @@ mod registry_tests {
                     .settled
                     .wait_timeout_while(late.state(), LIMIT, |s| matches!(s, Bytes::Reading))
                     .unwrap();
-                assert!(matches!(*state, Bytes::Waiting));
+                // The drain goes without it and does not read it again.
+                assert!(matches!(*state, Bytes::Read(None, 0)));
                 drop(state);
-                late.read_with(true, || Bytes::Read(None, 0));
+                late.read_with(true, || unreachable!("a panicked read is not read again by the drain"));
             }
             finished.recv_timeout(LIMIT).unwrap();
             worker.join().unwrap();

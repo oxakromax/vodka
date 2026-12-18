@@ -711,8 +711,13 @@ fn release(kind: Kind, released: Option<Heap>) {
     }
 }
 
-fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
-    if f.over_budget() {
+/// How long an empty card heap waits before the sweep lets it go, if at
+/// all. `urgent`: a texture waited for the driver's paging on a card at its
+/// target (`crate::cardmem` `take_urgent_trim`): the empty ones go now.
+fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool, urgent: bool) -> Option<u64> {
+    if urgent {
+        Some(0)
+    } else if f.over_budget() {
         Some(OVER_BUDGET_IDLE_MS)
     } else if tight && f.budget != 0 && f.used >= f.target() {
         Some(SPARE_IDLE_MS)
@@ -731,8 +736,11 @@ fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
+    // The urgent request (a paging stall, `crate::cardmem`) is taken only
+    // with figures: without them it waits for a sweep that has some.
     let Some(f) = crate::cardmem::figures() else { return };
-    let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
+    let urgent = crate::cardmem::take_urgent_trim();
+    let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget(), urgent) else { return };
     let now = crate::host::now_ms();
     let released = CARD_KINDS.map(|kind| {
         let mut pool = pool(kind);
@@ -930,12 +938,24 @@ mod tests {
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
             let normal = tight.then_some(SPARE_IDLE_MS);
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), None);
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
+            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight, false), None);
+            assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight, false), normal);
+            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight, false), normal);
+            assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight, false), Some(OVER_BUDGET_IDLE_MS));
         }
-        assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);
+        assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true, false), None);
+    }
+
+    #[test]
+    fn a_paging_stall_lets_empty_card_heaps_go_at_once() {
+        use crate::cardmem::Figures;
+        let f = Figures { budget: 16 << 30, system: 16 << 30, used: 0 };
+        assert_eq!(card_spare_idle_ms(f, false, true), Some(0));
+        assert_eq!(card_spare_idle_ms(Figures { used: f.budget + 1, ..f }, true, true), Some(0));
+        // An empty spare goes at once, but only one the pool could make again.
+        assert!(trim_card_spare(Growth::Ready, true, Some(1_000), 1_000, 0));
+        assert!(!trim_card_spare(Growth::Ready, false, Some(1_000), 1_000, 0));
+        assert!(!trim_card_spare(Growth::Unsupported, true, Some(1_000), 1_000, 0));
     }
 
     #[test]
