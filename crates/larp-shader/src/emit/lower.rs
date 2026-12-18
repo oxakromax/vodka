@@ -3138,8 +3138,19 @@ pub fn set_host_amd(on: bool) {
     super::key::settings_changed();
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread stand-in for [`set_host_amd`] in unit tests, so tests run in parallel do not
+    /// see each other's host vendor.
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether [`set_host_amd`] said the host GPU is AMD's.
 pub fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -11098,10 +11109,15 @@ impl<'a> Lower<'a> {
             return Some(false);
         }
         let wave = if self.x.native.wave64 { 64 } else { 32 };
+        // Not on an AMD host: AMD's D3D12 shader compiler (`amdxc64.dll`) crashes or faults on
+        // the widened form (RX 9070 XT, `larp-amd` #348 / PR #419); keeping the handle
+        // non-uniform per lane avoids both compiler crashes and world-entry device removals.
+        // VGLALALA, vodka-rdna v1.3.3 (e48536b).
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !host_is_amd()
             && self.whole_blocks().is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Some(true);

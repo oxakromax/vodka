@@ -2,8 +2,8 @@
 
 use super::int_image_load_tests::{image_load_2d, image_program, s_load_dwordx8};
 use crate::emit::lower::{
-    LANE_MASK, Lower, Parts, Shared, TEST_HOST_WAVE32, lower, take_needs, with_lane_pairs,
-    with_local_waves, with_split_joins,
+    LANE_MASK, Lower, Parts, Shared, TEST_HOST_AMD, TEST_HOST_WAVE32, lower, take_needs,
+    with_lane_pairs, with_local_waves, with_split_joins,
 };
 use crate::emit::{WIDENED, emit, shader::HEAP_HANDLES};
 use crate::native::StageIo;
@@ -152,6 +152,12 @@ fn check_select(wave64: bool, retry: bool) {
     assert_eq!(with_lane_pairs(|| l.split_join(&split)), Some(true));
     assert_eq!(with_local_waves(|| l.split_join(&split)), Some(true));
     assert_eq!(with_split_joins(|| l.split_join(&split)), Some(true));
+    // On an AMD host the join stays a per-lane (non-uniform) handle and is never widened:
+    // `amdxc64.dll` crashes or removes the device on the widened form (vodka-rdna v1.3.3).
+    let was_amd = TEST_HOST_AMD.replace(Some(true));
+    assert_eq!(l.split_join(&alike), Some(false));
+    assert_eq!(l.split_join(&split), Some(true));
+    TEST_HOST_AMD.set(was_amd);
     assert!(!l.split_join_needed);
     assert_eq!(l.split_join(&split), if retry { None } else { Some(true) });
     assert_eq!(l.split_join_needed, retry);

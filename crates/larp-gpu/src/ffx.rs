@@ -26,6 +26,7 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
+pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -74,6 +75,14 @@ pub(crate) fn texture_legacy_state(state: u32) -> Option<u32> {
     const SINGLE: u32 = (1 << 0) | STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
     let readable = state != 0 && state & !READS == 0;
     (readable || (state.is_power_of_two() && state & SINGLE != 0)).then(|| legacy_state(state))
+}
+
+/// `ffxOverrideVersion`: has the runtime make a context of the provider
+/// version `version_id` (one of [`versions`]'s ids) instead of the newest.
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
 }
 
 /// `FfxApiResourceDescription`.

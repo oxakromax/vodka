@@ -2014,33 +2014,72 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// actual prefix read on error, never the size of the allocated buffer.
 #[inline]
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
-    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), inflate_cache::release_decoded)
+    read_exact_with(
+        out,
+        offset,
+        |buf, at| file.seek_read(buf, at),
+        inflate_cache::release_decoded,
+        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+    )
 }
 
-// Recovery and regression cases adapted from Elijah-J, vodka PR #2619.
+/// The waits, in ms, between reads Windows refused for want of a resource
+/// once the decoded cache has been shed ([`read_exact_with`]): about 1.5 s
+/// at most for one request. From VGLALALA, vodka-rdna add5f88 (issue #16).
+const RETRY_WAITS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+/// ERROR_NOT_ENOUGH_MEMORY (8), ERROR_OUTOFMEMORY (14),
+/// ERROR_NO_SYSTEM_RESOURCES (1450), ERROR_NONPAGED_SYSTEM_RESOURCES (1451),
+/// ERROR_PAGED_SYSTEM_RESOURCES (1452), ERROR_WORKING_SET_QUOTA (1453),
+/// ERROR_COMMITMENT_LIMIT (1455): a read Windows refused for want of a
+/// resource, which may succeed a moment later.
+fn transient(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1451 | 1452 | 1453 | 1455))
+}
+
+/// Says once per run that a read is being tried again after a wait.
+fn retried(error: &std::io::Error) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            %error,
+            "dstorage: Windows refused a read for want of a resource; it is read again after a wait (said once)"
+        );
+    }
+}
+
+// Recovery and regression cases adapted from Elijah-J, vodka PR #2619, and
+// VGLALALA, vodka-rdna add5f88.
 #[inline]
 fn read_exact_with(
     out: &mut [u8],
     offset: u64,
     mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
     release: impl FnOnce(),
+    mut wait: impl FnMut(u64),
 ) -> Result<(), (usize, HRESULT)> {
-    use windows_sys::Win32::Foundation::ERROR_NO_SYSTEM_RESOURCES;
-
     let mut done = 0;
     let mut reclaim = Some(release);
+    let mut waits = RETRY_WAITS.iter();
     while done < out.len() {
         match read(&mut out[done..], offset + done as u64) {
             Ok(0) => return Err((done, END_OF_FILE)),
             Ok(n) => done += n,
             // Even sub-KiB archive reads can fail at the Windows commit
-            // limit. Shed the decoded cache once and resume at the first
-            // unread byte. A second failure still completes the request.
-            Err(error) if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES as i32) => {
-                let Some(release) = reclaim.take() else {
+            // limit (and, on PCs short of memory, hundreds of reads then the
+            // title's assertion, vodka-rdna #16). Shed the decoded cache once
+            // and resume at the first unread byte; failing again, wait and
+            // read again, a bounded number of times, before the request
+            // completes with the error.
+            Err(error) if transient(&error) => {
+                if let Some(release) = reclaim.take() {
+                    release();
+                } else if let Some(&ms) = waits.next() {
+                    retried(&error);
+                    wait(ms);
+                } else {
                     return Err((done, from_win32(&error)));
-                };
-                release();
+                }
             }
             Err(error) => return Err((done, from_win32(&error))),
         }
@@ -3318,24 +3357,94 @@ mod queue_tests {
                 }
                 _ => unreachable!(),
             }
-        }, || released.set(true));
+        }, || released.set(true), |_| unreachable!("the first refusal only sheds the cache"));
         assert_eq!(result, Ok(()));
         assert_eq!(&out, b"abcd");
+    }
+
+    #[test]
+    fn reads_refused_for_want_of_a_resource_are_tried_again() {
+        for code in [8, 14, 1450, 1451, 1452, 1453, 1455] {
+            assert!(transient(&std::io::Error::from_raw_os_error(code)), "{code}");
+        }
+        for code in [2, 5, 38, 1117] {
+            assert!(!transient(&std::io::Error::from_raw_os_error(code)), "{code}");
+        }
+        assert!(RETRY_WAITS.iter().sum::<u64>() < 2000);
+    }
+
+    /// After the cache is shed, each further refusal waits the next of
+    /// [`RETRY_WAITS`] and reads again at the first unread byte; a read that
+    /// then succeeds completes the request.
+    #[test]
+    fn pressure_after_the_reclaim_waits_and_resumes() {
+        let mut out = [0; 4];
+        let mut steps = [Ok(1), Err(1455), Err(1450), Err(8), Ok(1), Err(1453), Ok(2)].into_iter();
+        let (mut releases, mut waited) = (0, Vec::new());
+        let result = read_exact_with(
+            &mut out,
+            17,
+            |buf, at| {
+                assert_eq!(at + buf.len() as u64, 21);
+                match steps.next().unwrap() {
+                    Ok(n) => {
+                        buf[..n].fill(1);
+                        Ok(n)
+                    }
+                    Err(code) => Err(std::io::Error::from_raw_os_error(code)),
+                }
+            },
+            || releases += 1,
+            |ms| waited.push(ms),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, [1; 4]);
+        assert_eq!(releases, 1);
+        assert_eq!(waited, RETRY_WAITS[..3]);
+        assert!(steps.next().is_none());
+    }
+
+    /// Refusals that do not stop end the request with the refusal once the
+    /// cache has been shed and every wait taken.
+    #[test]
+    fn pressure_retries_are_bounded() {
+        let mut out = [0; 4];
+        let mut calls = 0;
+        let (mut releases, mut waited) = (0, Vec::new());
+        let result = read_exact_with(
+            &mut out,
+            0,
+            |buf, _| {
+                calls += 1;
+                if calls == 1 {
+                    buf[0] = 1;
+                    return Ok(1);
+                }
+                Err(std::io::Error::from_raw_os_error(1451))
+            },
+            || releases += 1,
+            |ms| waited.push(ms),
+        );
+        assert_eq!(result, Err((1, 0x8007_05abu32 as i32)));
+        assert_eq!(releases, 1);
+        assert_eq!(waited, RETRY_WAITS);
+        assert_eq!(calls, 1 + 1 + RETRY_WAITS.len() + 1);
     }
 
     #[test]
     fn archive_pressure_is_bounded_and_other_errors_pass_through() {
         let pressure = 0x8007_05aau32 as i32;
         let denied = 0x8007_0005u32 as i32;
-        for (first, last, expected, done, reclaims) in [
-            (5, Ok(0), denied, 2, 0),
-            (1450, Err(1450), pressure, 3, 1),
-            (1450, Err(5), denied, 3, 1),
-            (1450, Ok(0), END_OF_FILE, 3, 1),
+        for (first, last, expected, done, reclaims, waits) in [
+            (5, Ok(0), denied, 2, 0, 0),
+            (1450, Err(1450), pressure, 3, 1, RETRY_WAITS.len()),
+            (1450, Err(5), denied, 3, 1, 0),
+            (1450, Ok(0), END_OF_FILE, 3, 1, 0),
         ] {
             let mut out = [0; 4];
-            let mut steps = [Ok(2), Err(first), Ok(1), last].into_iter();
+            let mut steps = [Ok(2), Err(first), Ok(1)].into_iter().chain(std::iter::repeat(last));
             let mut releases = 0;
+            let mut waited = 0;
             let result = read_exact_with(
                 &mut out,
                 17,
@@ -3350,9 +3459,11 @@ mod queue_tests {
                     }
                 },
                 || releases += 1,
+                |_| waited += 1,
             );
             assert_eq!(result, Err((done, expected)));
             assert_eq!(releases, reclaims);
+            assert_eq!(waited, waits);
             assert_eq!(out, if done == 2 { [1, 1, 0, 0] } else { [1, 1, 1, 0] });
         }
     }
