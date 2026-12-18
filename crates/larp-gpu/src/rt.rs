@@ -245,15 +245,16 @@ fn ready() -> Option<&'static Ready> {
 
 /// Whether the dispatches that trace are held back now (dropped, as before [`Ready`]): for
 /// the vendor policy's `rt_hold_frames` frames (`LARP_RT_HOLD_FRAMES`: 60 on an AMD host,
-/// else 0) from the first one that traces, and again from the first after [`HOLD_GAP`]
-/// frames with none (a loading screen).
+/// else 0) from the first one that traces, and again from the first after a loading screen,
+/// when at least [`HOLD_WORLD_BUILDS`] bottom levels were built or rehydrated during the gap
+/// ([`rearm`]); a menu over the same world does not hold tracing back again.
 ///
-/// vodka-rdna aa1e59c, from port-gellhorn (gellhorn-050 387dc775, RESEARCH.md section 13):
-/// on an RX 7600 the device hung (DXGI_ERROR_DEVICE_HUNG) at the first frames that traced on
-/// entering the world, with every program tracing an empty top level or nothing built as
-/// well, so dropping dispatches over unbuilt structures ([`drop_unbuilt`]) does not cover it:
-/// it is the first tracing frames meeting the world's loading, not what is traced. Held back,
-/// 8 of 8 boots kept the device, and the lighting was the same once they ran.
+/// vodka-rdna aa1e59c + 55f401a, from port-gellhorn (gellhorn-050 387dc775, RESEARCH.md
+/// section 13): on an RX 7600 the device hung (DXGI_ERROR_DEVICE_HUNG) at the first frames
+/// that traced on entering the world, with built and empty structures alike. The hold is for
+/// the first tracing frames meeting the world's loading; rearming after any gap without
+/// tracing made the pause menu, map, phone or a minimized window leave coloured blotches and
+/// missing sun shadows for about a second after closing them (#106, #231, #242).
 fn held() -> bool {
     let frames = crate::vendor::policy().rt_hold_frames;
     if frames == 0 {
@@ -261,7 +262,15 @@ fn held() -> bool {
     }
     static START: AtomicU64 = AtomicU64::new(0);
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-    let held = holds(&START, &LAST, crate::frame::current(), frames);
+    static LAST_BUILDS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::frame::current();
+    let builds = WORLD_BUILDS.load(Ordering::Relaxed);
+    let last = LAST.swap(now, Ordering::Relaxed);
+    let last_builds = LAST_BUILDS.swap(builds, Ordering::Relaxed);
+    if rearm(now, last, builds.wrapping_sub(last_builds)) {
+        START.store(now, Ordering::Relaxed);
+    }
+    let held = now < START.load(Ordering::Relaxed).saturating_add(frames);
     if held {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -275,43 +284,37 @@ fn held() -> bool {
     held
 }
 
-/// [`held`] for frame `now`, with the frame its hold began at (`start`) and the last frame
-/// asked (`last`, `u64::MAX` before the first).
-fn holds(start: &AtomicU64, last: &AtomicU64, now: u64, frames: u64) -> bool {
-    let before = last.swap(now, Ordering::Relaxed);
-    if before == u64::MAX || now > before.saturating_add(HOLD_GAP) {
-        start.store(now, Ordering::Relaxed);
-    }
-    now < start.load(Ordering::Relaxed).saturating_add(frames)
+/// Whether [`held`] starts holding back again at frame `now`, the last dispatch that traced
+/// having been at frame `last` (`u64::MAX`: none yet), with `builds` bottom levels built or
+/// rehydrated since: at the first, and after a gap of more than [`HOLD_GAP`] frames in which
+/// the title loaded a world ([`HOLD_WORLD_BUILDS`]).
+fn rearm(now: u64, last: u64, builds: u64) -> bool {
+    last == u64::MAX || (now > last.saturating_add(HOLD_GAP) && builds >= HOLD_WORLD_BUILDS)
 }
 
-/// Frames without a dispatch that traces after which [`held`] holds the next ones back again.
+/// Frames without a dispatch that traces after which [`held`] may hold the next ones back again.
 const HOLD_GAP: u64 = 30;
+
+/// Bottom levels built or rehydrated during such a gap from which it is a world being loaded
+/// (and the next tracing frames are held back), not a menu over the same world.
+const HOLD_WORLD_BUILDS: u64 = 256;
+
+/// Bottom levels built or rehydrated by the title, for the process's life (not reset at the
+/// reports, unlike [`C`]): read by [`held`].
+static WORLD_BUILDS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 mod hold_tests {
     use super::*;
 
     #[test]
-    fn the_first_tracing_frames_are_held_and_again_after_a_gap() {
-        let (start, last) = (AtomicU64::new(0), AtomicU64::new(u64::MAX));
-        let held = |now| holds(&start, &last, now, 60);
-        // From the first frame that traces, 60 frames (several dispatches a frame), whatever
-        // the frame count is then.
-        for now in 500..560 {
-            assert!(held(now) && held(now), "{now}");
-        }
-        for now in 560..600 {
-            assert!(!held(now), "{now}");
-        }
-        // A gap of up to HOLD_GAP frames without tracing keeps going.
-        assert!(!held(599 + HOLD_GAP));
-        // A longer one (a loading screen) holds the next 60 back again.
-        let back = 599 + 2 * HOLD_GAP + 1;
-        for now in back..back + 60 {
-            assert!(held(now), "{now}");
-        }
-        assert!(!held(back + 60));
+    fn the_hold_rearms_after_a_loading_screen_but_not_after_a_menu() {
+        assert!(rearm(100, u64::MAX, 0));
+        assert!(!rearm(101, 100, 0));
+        assert!(!rearm(130, 100, 5_000));
+        assert!(!rearm(2_000, 100, 0));
+        assert!(!rearm(2_000, 100, HOLD_WORLD_BUILDS - 1));
+        assert!(rearm(2_000, 100, HOLD_WORLD_BUILDS));
     }
 }
 
@@ -5616,6 +5619,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (_, _, true) => C_UPDATES,
                 _ => C_BUILDS,
             };
+            if matches!(counter, C_BUILDS | C_REHYDRATES) {
+                WORLD_BUILDS.fetch_add(1, Ordering::Relaxed);
+            }
             accepted.push(AcceptedBuild {
                 k,
                 dest: job.dest,

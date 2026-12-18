@@ -176,6 +176,9 @@ pub(crate) struct HostPolicy {
     pub whole_buffers: bool,
     pub limit_pager_budget: bool,
     pub drop_unbuilt_rt: bool,
+    /// Draws of the title's shadows wait for a pipeline still being made
+    /// instead of being skipped (`LARP_SHADOW_WAIT`, [`shadow_wait_for`]).
+    pub shadow_wait: bool,
     pub keep_blas_compaction: bool,
     pub compact_prebuilt_rt: bool,
     pub keep_updatable_rt_whole: bool,
@@ -251,6 +254,7 @@ impl HostPolicy {
             whole_buffers: setting("LARP_WINE_NO_SPARSE").map_or(nvidia_wine, |v| v.trim() != "0"),
             limit_pager_budget: nvidia_wine,
             drop_unbuilt_rt: drop_unbuilt_for(amd, setting("LARP_DROP_UNBUILT_RT").as_deref()),
+            shadow_wait: shadow_wait_for(amd, setting("LARP_SHADOW_WAIT").as_deref()),
             keep_blas_compaction: amd,
             // Restrict the default to native NVIDIA. Clancy reported device
             // loss on the RX 9000 series during prebuilt copies.
@@ -308,6 +312,7 @@ impl HostPolicy {
             (self.whole_buffers, "whole-buffers"),
             (self.limit_pager_budget, "pager-cap"),
             (self.drop_unbuilt_rt, "drop-unbuilt-rt"),
+            (self.shadow_wait, "shadow-wait"),
             (self.keep_blas_compaction, "blas-compaction"),
             (self.compact_prebuilt_rt, "compact-prebuilt-rt"),
             (self.keep_updatable_rt_whole, "whole-updatable-rt"),
@@ -494,6 +499,19 @@ fn anisotropy_floor_for(amd: bool, asked: Option<&str>) -> Option<u32> {
     let Some(text) = asked else { return amd.then_some(16) };
     let n: u32 = text.trim().trim_end_matches(['x', 'X']).parse().ok()?;
     (2..=16).contains(&n).then_some(n)
+}
+
+/// VGLALALA/vodka-rdna 35afbfb, from SousaTrashBin/larp 908203b (cuddlyblanket/larp-frontier
+/// 803d9a4). The far shadow cascades are drawn once and kept: a caster whose pipeline was still
+/// being made, skipped there, stayed missing until the cascade was drawn again (an RX 7900 XT
+/// dropped 209 draws, among them `MS_VS_CascadeShadows_draw`). On by default on AMD, whose
+/// compiler is the slow one; `LARP_SHADOW_WAIT=1` waits on every card, `=0` on none.
+fn shadow_wait_for(amd: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => amd,
+    }
 }
 
 fn glass_override(value: Result<String, std::env::VarError>) -> (Option<bool>, &'static str) {
@@ -761,6 +779,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shadow_wait_defaults_to_amd_and_follows_the_variable() {
+        for (pci, id) in [
+            (AMD, 0x73df), (AMD, 0x744c), (AMD, 0x7550), (AMD, 0xffff),
+            (NVIDIA, 0x2684), (0x8086, 0x7550), (0x1234, 0),
+        ] {
+            for wine in [false, true] {
+                let default = pci == AMD;
+                assert_eq!(defaults(pci, id, wine).shadow_wait, default);
+                for (value, expected) in [
+                    (" 1 ", true), ("ON", true), ("true", true),
+                    ("0", false), (" off ", false), ("False", false),
+                    ("", default), ("unknown", default),
+                ] {
+                    let p = HostPolicy::detect(Vendor::from(pci), id, "", wine, || None, |key| {
+                        (key == "LARP_SHADOW_WAIT").then(|| value.to_owned()).ok_or(VarError::NotPresent)
+                    });
+                    assert_eq!(p.shadow_wait, expected, "{pci:#06x} {value:?}");
+                }
+            }
+        }
+        // Before a device is selected the policy is the unselected one: no wait.
+        assert!(!HostPolicy::defaults(Vendor::Other(0), 0, "", false, || None).shadow_wait);
     }
 
     #[test]

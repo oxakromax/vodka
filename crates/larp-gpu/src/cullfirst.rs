@@ -62,6 +62,20 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
 }
 
+/// Whether the program named `name` draws the title's shadows (`CS_`/`MS_`/`VS_`/`PS_`
+/// programs of cascaded, cached, local and tiled shadows), by its bare name.
+/// From SousaTrashBin/larp 908203b (cuddlyblanket/larp-frontier 803d9a4).
+pub(crate) fn is_shadow(name: &str) -> bool {
+    bare(name).contains("Shadow")
+}
+
+/// Whether a shader with `container` draws the title's shadows ([`is_shadow`]): where the host
+/// policy says so (`LARP_SHADOW_WAIT`, `crate::vendor::HostPolicy::shadow_wait`) its pipeline is
+/// waited for, never skipped while it is made.
+pub(crate) fn shadow_container(container: &[u8]) -> bool {
+    program_name(container).is_some_and(is_shadow)
+}
+
 /// `LARP_CULL_FIRST` (on by default).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -108,5 +122,24 @@ mod tests {
         }
         assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
         assert!(!of_container("vertex", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
+    }
+
+    #[test]
+    fn shadow_programs_are_known_by_name() {
+        for n in [
+            "MS_VS_CascadeShadows_draw",
+            "g:CS_CachedShadowsUpdate_0123abcd",
+            "PS_LocalShadows",
+            "VS_TiledShadowCasters",
+        ] {
+            assert!(is_shadow(n), "{n}");
+        }
+        // A group named like a shadow pass does not make its program one, and the match is by case.
+        for n in ["Shadows:CS_Tonemap_0123abcd", "PS_shadowless", "CS_BatchCullMeshlets"] {
+            assert!(!is_shadow(n), "{n}");
+        }
+        assert!(shadow_container(b"\0x:MS_VS_CascadeShadows_draw_0123abcd_Wrapped\0"));
+        assert!(!shadow_container(b"\0x:CS_Tonemap_0123abcd_Wrapped\0"));
+        assert!(!shadow_container(b"no name in here"));
     }
 }

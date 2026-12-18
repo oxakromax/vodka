@@ -750,8 +750,16 @@ impl Pending {
     /// results are read by later passes and frames, and the title's
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
+        self.lasting_with(crate::vendor::policy().shadow_wait)
+    }
+
+    /// [`Pending::lasting`], with the host policy's `shadow_wait` given.
+    fn lasting_with(&self, shadow_wait: bool) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            // The title's shadows: a far cascade is drawn once and kept, so a skipped caster
+            // stays missing (vodka-rdna 35afbfb, `LARP_SHADOW_WAIT`).
+            || (shadow_wait && self.shaders.iter().any(|s| s.shadow))
     }
 
     /// Graphics state of this pipeline, following `base` for quad-mask
@@ -3823,6 +3831,24 @@ mod tests {
     }
 
     #[test]
+    fn shadow_draws_last_where_the_policy_waits_for_them() {
+        for stage in ["mesh", "vertex", "pixel"] {
+            let plain = Pending::new(vec![test_shader(stage, "0123456789abcdef")], None);
+            assert!(!plain.lasting_with(true) && !plain.lasting_with(false), "{stage}");
+            let mut shader = test_shader(stage, "0123456789abcdef");
+            Arc::get_mut(&mut shader).unwrap().shadow = true;
+            let p = Pending::new(vec![shader], None);
+            assert!(p.lasting_with(true), "{stage}");
+            assert!(!p.lasting_with(false), "{stage}");
+        }
+        // A compute pipeline lasts either way.
+        let mut compute = test_shader("compute", "0123456789abcdef");
+        Arc::get_mut(&mut compute).unwrap().shadow = true;
+        let p = Pending::new(vec![compute], None);
+        assert!(p.lasting_with(false) && p.lasting_with(true));
+    }
+
+    #[test]
     fn startup_wait_is_unbounded() {
         let p = Pending::new(Vec::new(), None);
         let phases = PhasePreloads::default();
@@ -4431,6 +4457,7 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            shadow: false,
         })
     }
 
